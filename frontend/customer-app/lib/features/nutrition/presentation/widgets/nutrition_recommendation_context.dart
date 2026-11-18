@@ -33,8 +33,7 @@ class NutritionRecommendationContext extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (trace.isDemo ||
-                meals.any((meal) => meal.name.startsWith('[DEMO]'))) ...[
+            if (trace.isDemo || meals.any((meal) => meal.isLocalDemo)) ...[
               _DemoNotice(graphUsed: trace.isGraphDemo && trace.isGrounded),
               const SizedBox(height: AppSpacing.compact),
             ],

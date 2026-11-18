@@ -34,6 +34,8 @@ export function promotionPayload(form: PromotionForm, expectedUpdatedAt?: string
   const startsAt = fromDateTimeInput(form.startsAt);
   const endsAt = fromDateTimeInput(form.endsAt);
   if (Date.parse(endsAt) <= Date.parse(startsAt)) throw new Error('Thời điểm kết thúc phải sau thời điểm bắt đầu.');
+  if (form.discountType === 'percentage' && Number(form.discountValue) === 100 && !form.maxDiscountAmount.trim())
+    throw new Error('Mã giảm 100% cần có mức giảm tối đa vì chưa hỗ trợ đơn 0đ.');
   const terms = form.terms.split('\n').map((term) => term.trim()).filter(Boolean);
   if (terms.length > 20 || terms.some((term) => term.length > 500))
     throw new Error('Tối đa 20 điều kiện, mỗi điều kiện không quá 500 ký tự.');

@@ -12,6 +12,10 @@ import '../models/nutrition_week_generation_result.dart';
 import 'nutrition_operation_scope.dart';
 import 'nutrition_assessment_poller.dart';
 import 'nutrition_actions_controller.dart';
+import 'nutrition_week_generator.dart';
+import '../../domain/nutrition_menu_policy.dart';
+import 'nutrition_pantry_controller.dart';
+import '../../domain/pantry_ingredients.dart';
 export 'nutrition_session_controller.dart';
 export '../models/nutrition_flow_model.dart';
 import 'package:caresitter_customer/core/api/api_cancellation.dart';
@@ -23,12 +27,15 @@ import '../../data/repositories/nutrition_repository.dart';
 final nutritionControllerProvider = StateNotifierProvider.autoDispose
     .family<NutritionFlowController, NutritionRequestState, String>((ref, id) {
   ref.watch(nutritionSessionProvider);
+  ref.watch(nutritionPantryProvider(id).notifier);
   final user =
       ref.watch(authStateProvider.select((s) => s.valueOrNull?.userId));
   final cache = ref.watch(nutritionSnapshotProvider(id).notifier);
   return NutritionFlowController(
       ref.read(nutritionRepositoryProvider), id, user,
-      cache: cache);
+      cache: cache,
+      pantry: () =>
+          PantryIngredients.parse(ref.read(nutritionPantryProvider(id))));
 });
 final nutritionFlowProvider =
     Provider.autoDispose.family<NutritionFlow, String>((ref, id) {
@@ -69,12 +76,15 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
   int get _generation => _scope.generation;
   final NutritionSnapshotStore _cache;
   final bool _ownsCache;
+  final List<String> Function() _pantry;
   int _dateRequestGeneration = 0;
   DateTime? _automaticRecommendationDate;
-  bool _advancingAutomatically = false;
+  DateTime? _singleDayRequest;
+  String? _confirmedAssessmentId;
   NutritionFlowController(this.repository, this.id, this.user,
-      {NutritionSnapshotStore? cache})
-      : _cache = cache ?? NutritionSnapshotStore(),
+      {NutritionSnapshotStore? cache, List<String> Function()? pantry})
+      : _pantry = pantry ?? (() => const []),
+        _cache = cache ?? NutritionSnapshotStore(),
         _ownsCache = cache == null,
         super(NutritionRequestState(beneficiaryId: id, loading: true)) {
     Future.microtask(() {
@@ -106,11 +116,29 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
 
   void _publish(NutritionFlow value) {
     if (!mounted || !_cache.mounted) return;
+    final healthRevision = value.health?.revision ?? 0;
+    if (healthRevision != state.healthRevision) _confirmedAssessmentId = null;
+    final resource = value.resource;
+    if (resource != null && resource.healthRevision == healthRevision) {
+      // Opening a historical menu must not discard the current assessment.
+      final assessmentId = switch (resource.status) {
+        'confirmed' when resource.result.decision.allows('recommend') =>
+          resource.id,
+        'saved' || 'suggested' => resource.result.assessmentId,
+        _ => null,
+      };
+      if (assessmentId != null && assessmentId.isNotEmpty) {
+        _confirmedAssessmentId = assessmentId;
+      } else if (resource.status == 'needs_information' ||
+          resource.status == 'needs_professional_guidance') {
+        _confirmedAssessmentId = null;
+      }
+    }
     _cache.replace(
         NutritionSnapshot(health: value.health, resource: value.resource));
     state = NutritionRequestState(
         beneficiaryId: id,
-        healthRevision: value.health?.revision ?? 0,
+        healthRevision: healthRevision,
         resourceId: value.resource?.id,
         loading: value.loading,
         restoringPlan: value.restoringPlan,
@@ -124,6 +152,7 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
   }
 
   int get revision => view.health?.revision ?? 0;
+  DateTime? get singleDayRequest => _singleDayRequest;
   void _cancel() {
     _scope.cancel();
     _poller.stop();
@@ -133,6 +162,7 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
 
   Future<void> load({bool restorePlan = true}) async {
     _automaticRecommendationDate = null;
+    _singleDayRequest = null;
     _cancel();
     final generation = _generation;
     _publish(const NutritionFlow(loading: true));
@@ -209,56 +239,38 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
       }
     }
     _automaticRecommendationDate = plannedDate;
-    await assess();
+    final assessment = assess();
+    final generation = _generation;
+    await assessment;
     if (plannedDate != null) {
-      await _advanceAutomaticRecommendation(_generation);
+      await _advanceAutomaticRecommendation(generation);
     }
   }
 
   Future<void> _advanceAutomaticRecommendation(int generation) async {
-    if (_advancingAutomatically ||
-        !_current(generation) ||
-        _automaticRecommendationDate == null ||
-        view.error != null) {
-      return;
-    }
+    final date = _automaticRecommendationDate;
+    if (!_current(generation) || date == null || view.error != null) return;
     final resource = view.resource;
-    if (resource == null || resource.healthRevision != revision) {
+    if (resource == null ||
+        resource.healthRevision != revision ||
+        NutritionAssessmentRules.pending(resource.status)) {
       return;
     }
-    if (NutritionAssessmentRules.pending(resource.status)) {
-      return;
-    }
-    if (resource.status != 'awaiting_confirmation' ||
-        resource.payload['parserSchemaVersion'] != null ||
-        !resource.result.decision.allows('confirm') ||
-        !view.recommendationsEnabled) {
-      _automaticRecommendationDate = null;
-      return;
-    }
-    _advancingAutomatically = true;
-    final date = _automaticRecommendationDate!;
-    try {
-      await confirm();
-      if (!_current(generation) || view.error != null) {
-        return;
-      }
-      final confirmed = view.resource;
-      if (confirmed?.status != 'confirmed' ||
-          confirmed?.result.decision.allows('recommend') != true) {
-        return;
-      }
+    _automaticRecommendationDate = null;
+    if (!view.recommendationsEnabled) return;
+    final result = resource.result;
+    if (resource.status == 'confirmed' && result.decision.allows('recommend')) {
       await recommend(plannedDate: date);
-    } finally {
-      _automaticRecommendationDate = null;
-      _advancingAutomatically = false;
+    } else if (!result.hasParsedNotes ||
+        (_sameDate(_singleDayRequest, date) && !result.hasNewParsedFacts)) {
+      await confirmForDate(date);
     }
   }
 
   Future<void> assess({bool retryFailed = false}) async {
     if (!mounted || !view.canAssess) return;
     if (view.resource?.status == 'stale') {
-      await reassess();
+      await reassess(plannedDate: _automaticRecommendationDate);
       return;
     }
     final retryOf = retryFailed || view.resource?.status == 'failed'
@@ -279,35 +291,63 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
       () => _actions.confirm(view.resource!.id, revision, _token));
   Future<void> recommend({required DateTime plannedDate}) => _withResource(() =>
       _actions.recommend(view.resource!.id, revision, _token,
-          plannedDate: plannedDate));
+          plannedDate: plannedDate, availableIngredients: _pantry()));
 
-  Future<bool> recommendForDateUsingConfirmedHealth(
-      DateTime plannedDate) async {
-    if (!mounted || view.loading || view.restoringPlan || revision == 0) {
-      return false;
+  Future<void> confirmForDate(DateTime plannedDate) async {
+    if (!mounted ||
+        view.loading ||
+        view.dateLoading ||
+        !view.recommendationsEnabled) {
+      return;
     }
-    final current = view.resource;
-    if (current == null || current.healthRevision != revision) return false;
-    final assessmentId = current.status == 'confirmed'
-        ? current.id
-        : current.result.assessmentId;
-    if (assessmentId == null || assessmentId.isEmpty) return false;
-    await _withResource(() => _actions.recommend(
-          assessmentId,
-          revision,
-          _token,
-          plannedDate: plannedDate,
-        ));
-    final result = view.resource;
-    final resultDate = DateTime.tryParse(result?.result.plannedDate ?? '');
-    return view.error == null &&
-        result?.status == 'suggested' &&
-        _sameDate(resultDate, _dateOnly(plannedDate));
+    final assessment = view.resource;
+    if (assessment == null ||
+        assessment.status != 'awaiting_confirmation' ||
+        assessment.healthRevision != revision ||
+        !assessment.result.decision.allows('confirm')) {
+      return;
+    }
+    final generation = _generation;
+    await confirm();
+    if (!_current(generation) || view.error != null) return;
+    final confirmed = view.resource;
+    if (confirmed?.status == 'confirmed' &&
+        confirmed?.result.decision.allows('recommend') == true) {
+      await recommend(plannedDate: plannedDate);
+    }
+  }
+
+  Future<void> suggestForDate(DateTime plannedDate) async {
+    if (!mounted ||
+        view.loading ||
+        view.restoringPlan ||
+        view.dateLoading ||
+        !view.recommendationsEnabled ||
+        revision == 0) {
+      return;
+    }
+    selectDate(plannedDate);
+    _singleDayRequest = _dateOnly(plannedDate);
+    final assessmentId = _confirmedAssessmentId;
+    if (assessmentId == null) {
+      await saveHealthAndAssess(const {}, plannedDate: plannedDate);
+      return;
+    }
+    _cancel();
+    final generation = _generation;
+    final failure = await _withResource(() => _actions.recommend(
+        assessmentId, revision, _token,
+        plannedDate: plannedDate, availableIngredients: _pantry()));
+    if (_current(generation) &&
+        (failure?.stale == true ||
+            (failure == null && view.resource?.status == 'stale'))) {
+      await reassess(plannedDate: plannedDate);
+    }
   }
 
   Future<NutritionWeekGenerationResult> generateWeek(DateTime startDate,
       {int days = 7}) async {
-    if (!const {3, 5, 7}.contains(days)) {
+    if (!NutritionMenuPolicy.validDayCount(days)) {
       return NutritionWeekGenerationResult(
           createdDays: 0,
           existingDays: 0,
@@ -349,183 +389,51 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
     _automaticRecommendationDate = null;
     _cancel();
     final generation = _generation;
-    final healthRevision = revision;
-    final firstDate = _dateOnly(startDate);
-    var created = 0;
-    var existing = 0;
-    String? failure;
-    NutritionFailureModel? requestFailure;
-    var stale = false;
-    NutritionResourceModel? firstPlan;
-    final usedIds = <String>{};
-    final usedNames = <String>{};
     _setWeekProgress(0, targetDays: days);
     _publish(NutritionFlow(
         health: starting.health,
         resource: resource,
         loading: true,
         recommendationsEnabled: starting.recommendationsEnabled));
-    try {
-      final savedPlans = await _actions.plans(_token, weekStart: firstDate);
-      if (!_current(generation)) {
-        return NutritionWeekGenerationResult(
-            createdDays: created, existingDays: existing, targetDays: days);
-      }
-      final byDate = <String, NutritionResourceModel>{};
-      final lastDate =
-          DateTime(firstDate.year, firstDate.month, firstDate.day + days - 1);
-      for (final plan in savedPlans) {
-        final date = DateTime.tryParse(plan.plannedDate);
-        if (plan.id.isEmpty ||
-            date == null ||
-            date.isBefore(firstDate) ||
-            date.isAfter(lastDate) ||
-            byDate.containsKey(plan.plannedDate)) {
-          continue;
-        }
-        final stored = await _actions.openPlan(plan.id, _token);
-        if (!_current(generation)) break;
-        final signatures = _menuSignatures(stored);
-        stale =
-            stored.status == 'stale' || stored.healthRevision != healthRevision;
-        if (stored.status != 'saved' ||
-            stale ||
-            !_sameDate(
-                DateTime.tryParse(stored.result.plannedDate ?? ''), date) ||
-            signatures == null ||
-            usedIds.contains(signatures.$1) ||
-            usedNames.contains(signatures.$2)) {
-          failure =
-              'Thực đơn ngày ${date.day}/${date.month} cần được kiểm tra lại.';
-          break;
-        }
-        byDate[plan.plannedDate] = stored;
-        usedIds.add(signatures.$1);
-        usedNames.add(signatures.$2);
-      }
-      existing = byDate.length;
-      _setWeekProgress(existing, targetDays: days);
-      for (var day = 0; day < days && failure == null; day++) {
-        if (!_current(generation)) break;
-        final date =
-            DateTime(firstDate.year, firstDate.month, firstDate.day + day);
-        final dateKey = _apiDate(date);
-        final previous = byDate[dateKey];
-        NutritionResourceModel plan;
-        if (previous != null) {
-          plan = previous;
-        } else {
-          final suggestion = await _actions.recommend(
-              assessmentId, healthRevision, _token,
-              plannedDate: date);
-          if (!_current(generation)) break;
-          stale = suggestion.status == 'stale' ||
-              suggestion.healthRevision != healthRevision;
-          if (suggestion.status != 'suggested' ||
-              stale ||
-              !_sameDate(DateTime.tryParse(suggestion.result.plannedDate ?? ''),
-                  date) ||
-              !suggestion.result.decision.allows('save')) {
-            failure =
-                'Chưa tìm được thực đơn phù hợp cho ngày ${date.day}/${date.month}.';
-            break;
-          }
-          final signatures = _menuSignatures(suggestion);
-          if (signatures == null ||
-              usedIds.contains(signatures.$1) ||
-              usedNames.contains(signatures.$2)) {
-            failure =
-                'Chưa tìm được thực đơn khác các ngày trước cho ngày ${date.day}/${date.month}.';
-            break;
-          }
-          plan = await _actions.save(suggestion.id, healthRevision, _token,
-              plannedDate: date);
-          if (!_current(generation)) break;
-          stale =
-              plan.status == 'stale' || plan.healthRevision != healthRevision;
-          if (plan.status != 'saved' ||
-              stale ||
-              !_sameDate(
-                  DateTime.tryParse(plan.result.plannedDate ?? ''), date)) {
-            failure = 'Chưa lưu được thực đơn ngày ${date.day}/${date.month}.';
-            break;
-          }
-        }
-        final signatures = _menuSignatures(plan);
-        if (signatures == null ||
-            (previous == null &&
-                (usedIds.contains(signatures.$1) ||
-                    usedNames.contains(signatures.$2)))) {
-          failure =
-              'Thực đơn ngày ${date.day}/${date.month} trùng hoặc thiếu bữa.';
-          break;
-        }
-        usedIds.add(signatures.$1);
-        usedNames.add(signatures.$2);
-        firstPlan ??= plan;
-        if (previous == null) created++;
-        _setWeekProgress(created + existing, targetDays: days);
-      }
-    } catch (error) {
-      if (_current(generation)) {
-        requestFailure = NutritionFailureModel(error);
-        failure = requestFailure.message;
-      }
-    } finally {
-      if (_current(generation)) {
-        _setWeekProgress(null);
-        final denied = requestFailure?.denied == true;
-        final changed = stale || requestFailure?.stale == true;
-        final result = firstPlan ?? resource;
-        _publish(NutritionFlow(
-            health: denied ? null : starting.health,
-            resource: denied
-                ? null
-                : changed
-                    ? result.withStatus('stale')
-                    : result,
-            error: failure,
-            recommendationsEnabled: starting.recommendationsEnabled));
-      }
-    }
-    return NutritionWeekGenerationResult(
-        createdDays: created,
-        existingDays: existing,
-        targetDays: days,
-        error: failure);
-  }
-
-  (String, String)? _menuSignatures(NutritionResourceModel resource) {
-    final meals = resource.result.meals.toList()
-      ..sort((a, b) => a.mealType.compareTo(b.mealType));
-    if (meals.length != 3 ||
-        !meals
-            .map((meal) => meal.mealType)
-            .toSet()
-            .containsAll(const {'breakfast', 'lunch', 'dinner'}) ||
-        meals.any((meal) =>
-            meal.recipeVersionId.isEmpty || meal.name.trim().isEmpty)) {
-      return null;
-    }
-    return (
-      meals.map((meal) => '${meal.mealType}:${meal.recipeVersionId}').join('|'),
-      meals
-          .map((meal) => '${meal.mealType}:${meal.name.trim().toLowerCase()}')
-          .join('|'),
+    final outcome = await NutritionWeekGenerator(_actions).generate(
+      assessmentId: assessmentId,
+      healthRevision: revision,
+      startDate: startDate,
+      days: days,
+      availableIngredients: List<String>.of(_pantry()),
+      token: _token,
+      isCurrent: () => _current(generation),
+      onProgress: (progress) {
+        if (_current(generation)) _setWeekProgress(progress, targetDays: days);
+      },
     );
+    if (_current(generation)) {
+      _setWeekProgress(null);
+      final result = outcome.firstPlan ?? resource;
+      _publish(NutritionFlow(
+          health: outcome.denied ? null : starting.health,
+          resource: outcome.denied
+              ? null
+              : outcome.stale
+                  ? result.withStatus('stale')
+                  : result,
+          error: outcome.result.error,
+          recommendationsEnabled: starting.recommendationsEnabled));
+    }
+    return outcome.result;
   }
 
-  String _apiDate(DateTime date) => date.toIso8601String().split('T').first;
-
-  Future<void> reassess() async {
+  Future<void> reassess({DateTime? plannedDate}) async {
     if (!mounted || view.loading || view.restoringPlan) return;
+    final singleDay = _singleDayRequest;
     final refresh = load(restorePlan: false);
     final generation = _generation;
     await refresh;
     if (!_current(generation) || view.health == null || view.error != null) {
       return;
     }
-    await assess();
+    _singleDayRequest = singleDay;
+    await saveHealthAndAssess(const {}, plannedDate: plannedDate ?? singleDay);
   }
 
   Future<void> save() =>
@@ -541,6 +449,7 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
   void selectDate(DateTime date) {
     if (!mounted || state.dateLoading) return;
     _automaticRecommendationDate = null;
+    _singleDayRequest = null;
     _setDateState(selectedDate: _dateOnly(date), clearError: true);
   }
 
@@ -556,6 +465,10 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
     if (!mounted || state.dateLoading) return false;
     final requestGeneration = ++_dateRequestGeneration;
     final selectedDate = _dateOnly(date);
+    if (!_sameDate(_automaticRecommendationDate, selectedDate)) {
+      _automaticRecommendationDate = null;
+    }
+    if (!_sameDate(_singleDayRequest, selectedDate)) _singleDayRequest = null;
     _setDateState(selectedDate: selectedDate, loading: true, clearError: true);
     try {
       final currentDate =
@@ -636,14 +549,10 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
             progress == null ? null : targetDays ?? state.planTargetDays);
   }
 
-  DateTime _dateOnly(DateTime date) =>
-      DateTime(date.year, date.month, date.day);
+  DateTime _dateOnly(DateTime date) => NutritionMenuPolicy.dateOnly(date);
 
   bool _sameDate(DateTime? first, DateTime second) =>
-      first != null &&
-      first.year == second.year &&
-      first.month == second.month &&
-      first.day == second.day;
+      NutritionMenuPolicy.sameDate(first, second);
 
   static const _dateLoadFailure =
       'Chưa tải được thực đơn cho ngày đã chọn. Vui lòng thử lại.';
@@ -651,6 +560,7 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
   Future<void> openPlan(String planId) async {
     if (!mounted || view.loading || view.restoringPlan) return;
     _automaticRecommendationDate = null;
+    _singleDayRequest = null;
     // A result from the previous assessment must not replace this saved plan.
     _cancel();
     final generation = _generation;
@@ -688,7 +598,7 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
     }
   }
 
-  Future<void> _withResource(
+  Future<NutritionFailureModel?> _withResource(
           Future<NutritionResourceModel> Function() action) =>
       _run(() async {
         final resource = await action();
@@ -698,8 +608,9 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
             recommendationsEnabled: view.recommendationsEnabled);
       });
 
-  Future<void> _run(Future<NutritionFlow> Function() action) async {
-    if (!mounted || view.loading || revision == 0) return;
+  Future<NutritionFailureModel?> _run(
+      Future<NutritionFlow> Function() action) async {
+    if (!mounted || view.loading || revision == 0) return null;
     final generation = _generation;
     final previous = view;
     _publish(NutritionFlow(
@@ -723,8 +634,10 @@ class NutritionFlowController extends StateNotifier<NutritionRequestState> {
                     : previous.resource,
             error: failure.message,
             recommendationsEnabled: previous.recommendationsEnabled));
+        return failure;
       }
     }
+    return null;
   }
 
   void _schedule(String assessment, int generation) {

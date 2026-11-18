@@ -20,7 +20,10 @@ class BookingSubmissionController {
   Future<BookingSubmissionOutcome> submit(BookingWizardState snapshot,
       {required BeneficiaryModel recipient,
       required String serviceId,
+      List<String> serviceRequiredSkills = const [],
       required String? caregiverId,
+      String? promotionCode,
+      int? expectedPayableAmount,
       required bool Function() current,
       required void Function(String) progress}) async {
     BookingDraft? draft;
@@ -42,17 +45,28 @@ class BookingSubmissionController {
       if (!current()) return _outcome(const BookingSubmitIgnored());
       progress('Đang đặt lịch…');
       final start = ScheduleRules.at(snapshot.date!, snapshot.startMinutes!);
+      final requiredSkills = {
+        ...serviceRequiredSkills,
+        ...recipient.requiredCaregiverSkills
+      }.toList()
+        ..sort();
       final key = _keys.putIfAbsent(
           jsonEncode([
             recipient.id,
             serviceId,
             snapshot.addressId,
             start.toUtc().toIso8601String(),
-            snapshot.duration
+            snapshot.duration,
+            requiredSkills,
+            promotionCode,
+            expectedPayableAmount,
           ]),
           () => const Uuid().v4());
       draft = BookingDraft(
           idempotencyKey: key,
+          promotionCode: promotionCode,
+          expectedPayableAmount: expectedPayableAmount,
+          requiredSkills: requiredSkills,
           beneficiaryId: recipient.id,
           serviceTypeId: serviceId,
           caregiverId: caregiverId,
@@ -62,8 +76,8 @@ class BookingSubmissionController {
           scheduledEnd: start.add(Duration(hours: snapshot.duration)));
       final booking = await actions.createBooking(draft);
       return _outcome(current()
-          ? BookingSubmitted(
-              booking.id, 'Đã tạo booking • đang chờ caregiver nhận ca')
+          ? BookingSubmitted(booking.id,
+              'Đã tạo lịch. Vui lòng thanh toán để gửi yêu cầu nhận ca.')
           : const BookingSubmitIgnored());
     } on BookingCreatedException catch (error) {
       return _outcome(current()
@@ -84,6 +98,10 @@ class BookingSubmissionController {
                   : error.message,
               caregiverConflict: conflict),
           reviewRecipient: error.code?.startsWith('beneficiary.') == true,
+          promotionError: draft?.promotionCode != null &&
+                  error.code?.startsWith('promotion.') == true
+              ? error.message
+              : null,
           reloadSelf: error.code == BookingErrorCodes.selfExists);
     } catch (_) {
       return _outcome(current()
@@ -95,11 +113,13 @@ class BookingSubmissionController {
 
   BookingSubmissionOutcome _outcome(BookingSubmitResult result,
           {BookingDraft? uncertainDraft,
+          String? promotionError,
           bool reviewRecipient = false,
           bool reloadSelf = false}) =>
       (
         result: result,
         uncertainDraft: uncertainDraft,
+        promotionError: promotionError,
         reviewRecipient: reviewRecipient,
         reloadSelf: reloadSelf
       );

@@ -37,6 +37,10 @@ class AppNotificationDeepLinkService implements NotificationDeepLinkService {
     final bookingId = _safeId(data['bookingId']);
     final type = data['type']?.toString().trim().toUpperCase() ?? '';
     final status = data['status']?.toString().trim().toLowerCase() ?? '';
+    final conversationId = _safeId(data['conversationId']);
+    if (type == 'SUPPORT_CHAT' && conversationId != null) {
+      return AppRoutes.supportChatConversation(conversationId);
+    }
     final supplied = _normalizeSuppliedRoute(data['deepLink']);
 
     if (supplied != null) return supplied;
@@ -68,7 +72,7 @@ class AppNotificationDeepLinkService implements NotificationDeepLinkService {
     if (route == null) return;
 
     final isAuthenticated =
-        _ref.read(authStateProvider).value?.isAuthenticated ?? false;
+        _ref.read(authStateProvider).valueOrNull?.isAuthenticated == true;
     if (!isAuthenticated) {
       _pendingRoute = route;
       return;
@@ -81,7 +85,7 @@ class AppNotificationDeepLinkService implements NotificationDeepLinkService {
     if (_disposed) return;
     final route = _pendingRoute;
     final isAuthenticated =
-        _ref.read(authStateProvider).value?.isAuthenticated ?? false;
+        _ref.read(authStateProvider).valueOrNull?.isAuthenticated == true;
     if (route == null || !isAuthenticated) return;
     _pendingRoute = null;
     _ref.read(appRouterProvider).go(route);

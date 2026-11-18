@@ -1,5 +1,5 @@
 import 'package:caresitter_customer/core/theme/app_theme.dart';
-import '../common/booking_total_card.dart';
+import '../common/booking_promotion_field.dart';
 import 'package:caresitter_customer/core/utils/date_formatter.dart';
 import 'package:caresitter_customer/features/catalog/presentation/controllers/address_controller.dart';
 import 'package:flutter/material.dart';
@@ -75,7 +75,12 @@ class ConfirmStep extends ConsumerWidget {
           _ConfirmRow(icon: '📍', text: address.shortAddress),
       ]),
       const SizedBox(height: AppSpacing.tight),
-      BookingTotalCard(amount: service == null ? null : service.pricePerHour * flow.duration),
+      BookingPromotionField(
+        key: ValueKey(args),
+        args: args,
+        estimatedAmount:
+            service == null ? null : service.pricePerHour * flow.duration,
+      ),
     ]);
   }
 }

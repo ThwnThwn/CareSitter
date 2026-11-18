@@ -9,6 +9,7 @@ class NutritionKnowledgeHitModel {
     required this.sourceTitle,
     required this.sourceRevisionId,
     this.excerpt,
+    this.summary,
   });
 
   final String chunkId;
@@ -18,6 +19,7 @@ class NutritionKnowledgeHitModel {
   final String sourceTitle;
   final String sourceRevisionId;
   final String? excerpt;
+  final String? summary;
 
   factory NutritionKnowledgeHitModel.fromJson(Map<String, dynamic> json) =>
       NutritionKnowledgeHitModel(
@@ -28,6 +30,7 @@ class NutritionKnowledgeHitModel {
         sourceTitle: json['sourceTitle'] as String? ?? '',
         sourceRevisionId: json['sourceRevisionId'] as String? ?? '',
         excerpt: json['excerpt'] as String?,
+        summary: json['summary'] as String?,
       );
 }
 
@@ -35,7 +38,9 @@ class NutritionKnowledgeSearchModel {
   const NutritionKnowledgeSearchModel({
     required this.query,
     required this.results,
+    this.references = const [],
     this.localDemo = false,
+    this.generalKnowledge = false,
     this.answerChunkId,
     this.answerChunkIds = const [],
     this.answerStatus,
@@ -45,7 +50,9 @@ class NutritionKnowledgeSearchModel {
 
   final String query;
   final List<NutritionKnowledgeHitModel> results;
+  final List<NutritionKnowledgeHitModel> references;
   final bool localDemo;
+  final bool generalKnowledge;
   final String? answerChunkId;
   final List<String> answerChunkIds;
   final String? answerStatus;
@@ -53,7 +60,7 @@ class NutritionKnowledgeSearchModel {
   final String? answerProvider;
 
   bool get isAiSuggestion =>
-      localDemo &&
+      (localDemo || (generalKnowledge && results.isEmpty)) &&
       answerProvider == 'Gemini' &&
       answerStatus == 'ai_suggestion' &&
       answerChunkId == null &&
@@ -102,6 +109,7 @@ class NutritionKnowledgeSearchModel {
       NutritionKnowledgeSearchModel(
         query: json['query'] as String? ?? '',
         localDemo: json['localDemo'] == true,
+        generalKnowledge: json['generalKnowledge'] == true,
         answerChunkId: json['answerChunkId'] as String?,
         answerChunkIds: (json['answerChunkIds'] as List<dynamic>? ?? const [])
             .whereType<String>()
@@ -112,9 +120,13 @@ class NutritionKnowledgeSearchModel {
             .map((item) => NutritionKnowledgeAnswerBlockModel.fromJson(
                 Map<String, dynamic>.from(item as Map)))
             .toList(growable: false),
-        results: (json['results'] as List<dynamic>? ?? const [])
-            .map((item) => NutritionKnowledgeHitModel.fromJson(
-                Map<String, dynamic>.from(item as Map)))
-            .toList(growable: false),
+        results: _readHits(json['results']),
+        references: _readHits(json['references']),
       );
+
+  static List<NutritionKnowledgeHitModel> _readHits(Object? value) =>
+      (value as List<dynamic>? ?? const [])
+          .map((item) => NutritionKnowledgeHitModel.fromJson(
+              Map<String, dynamic>.from(item as Map)))
+          .toList(growable: false);
 }

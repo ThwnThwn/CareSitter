@@ -7,7 +7,7 @@ class SettingsBookingStats extends StatelessWidget {
   const SettingsBookingStats(
       {super.key, required this.bookingCount, required this.totalSpent});
   final int bookingCount;
-  final double totalSpent;
+  final int totalSpent;
 
   @override
   Widget build(BuildContext context) =>

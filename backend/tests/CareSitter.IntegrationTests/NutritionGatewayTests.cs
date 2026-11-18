@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using CareSitter.ApiHost.Nutrition;
+using CareSitter.ApiHost.Security;
 using CareSitter.Contracts.Services;
 using CareSitter.Infrastructure.Auth;
 using CareSitter.Nutrition.Grpc.V1;
@@ -19,6 +20,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
@@ -49,6 +51,7 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
         _apiHost = await new HostBuilder().UseEnvironment("Development").ConfigureWebHost(web => web.UseTestServer().ConfigureServices(services =>
         {
             services.AddLogging(); services.AddHttpContextAccessor();
+            services.AddApiRateLimiting();
             services.AddJwtAuthentication(configuration); services.AddSingleton<IAccessSessionValidator>(new Sessions());
             services.Configure<NutritionGatewayOptions>(configuration.GetSection("NutritionGateway"));
             services.Configure<NutritionKnowledgeOptions>(options =>
@@ -66,7 +69,8 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
                 context.Connection.RemoteIpAddress = IPAddress.Parse("192.168.55.20");
                 await next();
             });
-            app.UseRouting(); app.UseAuthentication(); app.UseAuthorization(); app.UseEndpoints(endpoints => endpoints.MapControllers());
+            app.UseRouting(); app.UseAuthentication(); app.UseRateLimiter(); app.UseAuthorization();
+            app.UseEndpoints(endpoints => endpoints.MapControllers());
         })).StartAsync();
         _http = _apiHost.GetTestClient();
     }
@@ -149,7 +153,66 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
         Assert.Equal(expectedDemo ? "Gemini" : null, result.AnswerProvider);
         Assert.Equal(expectedDemo ? 1 : 0, result.AnswerBlocks?.Count);
         Assert.Equal(expectedDemo ? "Fixture source passage." : null, Assert.Single(result.Results).Excerpt);
+        Assert.Equal(expectedDemo ? "Fixture section summary." : null, Assert.Single(result.Results).Summary);
         Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Tunnel_gets_general_Gemini_with_reference_metadata(
+        bool forgedCitation, bool referenceContainsExcerpt)
+    {
+        _apiHost.Services.GetRequiredService<IOptions<NutritionKnowledgeOptions>>().Value.GeneralKnowledgeEnabled = true;
+        _stub.ForgeGeneralCitation = forgedCitation;
+        _stub.ReferenceContainsExcerpt = referenceContainsExcerpt;
+        Authenticate();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/v1/nutrition/knowledge?q=fiber");
+        request.Headers.Host = "customer.example";
+        request.Headers.Add("X-Forwarded-For", "203.0.113.10");
+        using var response = await _http.SendAsync(request);
+
+        Assert.True(_stub.KnowledgeRequest?.GeneralKnowledge);
+        Assert.False(_stub.KnowledgeRequest?.LocalDemo);
+        if (forgedCitation || referenceContainsExcerpt)
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            return;
+        }
+
+        response.EnsureSuccessStatusCode();
+        var result = (await response.Content.ReadFromJsonAsync<NutritionKnowledgeSearchResponse>())!;
+        Assert.True(result.GeneralKnowledge);
+        Assert.False(result.LocalDemo);
+        Assert.Empty(result.Results);
+        Assert.Empty(result.AnswerChunkIds!);
+        Assert.Equal("Gemini", result.AnswerProvider);
+        Assert.Equal("ai_suggestion", result.AnswerStatus);
+        var block = Assert.Single(result.AnswerBlocks!);
+        Assert.Equal("General nutrition answer.", block.Text);
+        Assert.Empty(block.ChunkIds);
+        var reference = Assert.Single(result.References!);
+        Assert.Equal("Tài liệu thử nghiệm", reference.SourceTitle);
+        Assert.Equal(42, reference.PdfPage);
+        Assert.Equal("41", reference.PrintedPage);
+        Assert.Null(reference.Excerpt);
+        Assert.Null(reference.Summary);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
+    public async Task Knowledge_limits_requests_from_the_same_customer()
+    {
+        Authenticate();
+        for (var index = 0; index < 6; index++)
+        {
+            using var response = await _http.GetAsync("/api/v1/nutrition/knowledge?q=fiber");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        using var rejected = await _http.GetAsync("/api/v1/nutrition/knowledge?q=fiber");
+        Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
     }
 
     [Theory]
@@ -338,11 +401,12 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
         Authenticate(); var id = Guid.NewGuid(); var assessment = Guid.NewGuid(); var recipe = Guid.NewGuid();
         var response = await _http.PostAsJsonAsync($"/api/v1/beneficiaries/{_beneficiary}/{route.Replace("{id}", id.ToString())}",
             new { expectedHealthRevision = 7, idempotencyKey = Guid.NewGuid(), assessmentId = assessment,
-                recommendationId = id, recipeVersionId = recipe, mealType = "breakfast" });
+                recommendationId = id, recipeVersionId = recipe, mealType = "breakfast", availableIngredients = new[] { "cá", "bí đỏ" } });
         Assert.Equal(operation == CommandOperation.Assess ? 202 : 200, (int)response.StatusCode);
         Assert.Equal(operation, _stub.Command!.Operation); Assert.Equal(assessment.ToString(), _stub.Command.AssessmentId);
         Assert.Equal(recipe.ToString(), _stub.Command.RecipeVersionId); Assert.Equal("breakfast", _stub.Command.MealType);
         Assert.False(_stub.Command.HasPlannedDate);
+        Assert.Equal(new[] { "cá", "bí đỏ" }, _stub.Command.AvailableIngredients);
         if (operation is CommandOperation.Confirm or CommandOperation.Replace or CommandOperation.Save) Assert.Equal(id.ToString(), _stub.Command.ResourceId);
         else Assert.False(_stub.Command.HasResourceId);
     }
@@ -431,6 +495,8 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
         public string[] BlockIds = ["demo"];
         public int KnowledgeSources = 1;
         public string AnswerStatus = "answered";
+        public bool ForgeGeneralCitation;
+        public bool ReferenceContainsExcerpt;
         public string? ListBeneficiary, MealType, WeekStart;
         public Failure? Failure;
         public Status? TransportError;
@@ -490,12 +556,32 @@ public sealed class NutritionGatewayTests : IAsyncLifetime
         {
             await ObserveAsync(context);
             KnowledgeRequest = request;
+            if (request.GeneralKnowledge)
+            {
+                var general = new KnowledgeSearchResponse
+                {
+                    Query = request.Query, GeneralKnowledge = true,
+                    AnswerStatus = "ai_suggestion", AnswerProvider = "Gemini"
+                };
+                var answer = new KnowledgeAnswerBlock { Text = "General nutrition answer." };
+                if (ForgeGeneralCitation) answer.ChunkIds.Add("private-book");
+                general.AnswerBlocks.Add(answer);
+                general.References.Add(new KnowledgeHit
+                {
+                    ChunkId = "related", Heading = "Chất xơ", PdfPage = 42,
+                    PrintedPage = "41", SourceTitle = "Tài liệu thử nghiệm", SourceRevisionId = "r1",
+                    Excerpt = ReferenceContainsExcerpt ? "Private book excerpt." : ""
+                });
+                return general;
+            }
+
             var result = new KnowledgeSearchResponse { Query = request.Query, LocalDemo = true, AnswerChunkId = AnswerStatus == "ai_suggestion" ? "" : "demo",
                 AnswerStatus = AnswerStatus, AnswerProvider = "Gemini" };
             result.AnswerChunkIds.AddRange(AnswerIds);
             for (var index = 1; index <= KnowledgeSources; index++)
                 result.Results.Add(new KnowledgeHit { ChunkId = index == 1 ? "demo" : $"demo{index}", Heading = "Fixture",
-                    SourceTitle = "Test", PdfPage = index + 3, SourceRevisionId = "v1", Excerpt = "Fixture source passage." });
+                    SourceTitle = "Test", PdfPage = index + 3, SourceRevisionId = "v1", Excerpt = "Fixture source passage.",
+                    Summary = "Fixture section summary." });
             var block = new KnowledgeAnswerBlock { Text = "Gemini generated fixture answer." };
             block.ChunkIds.AddRange(BlockIds);
             result.AnswerBlocks.Add(block);

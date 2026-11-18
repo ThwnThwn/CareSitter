@@ -33,6 +33,8 @@ class NutritionKnowledgePresentation {
   }
 
   String get failureMessage => switch (search.answerStatus) {
+        'invalid_output' when search.generalKnowledge =>
+          'Gemini phản hồi ở định dạng chưa phù hợp. Hãy thử tra cứu lại.',
         'invalid_output' =>
           'Gemini đã phản hồi nhưng câu trả lời chưa khớp đầy đủ với nguồn tài liệu. Hãy thử lại hoặc xem các đoạn liên quan bên dưới.',
         'timeout' => 'AI phản hồi quá lâu. Hãy thử tra cứu lại.',
@@ -40,9 +42,13 @@ class NutritionKnowledgePresentation {
           'Gemini đang giới hạn lượt gọi. Vui lòng thử lại sau.',
         'not_configured' =>
           'Chức năng trả lời bằng AI chưa được cấu hình trên máy chủ.',
+        'unavailable' when search.generalKnowledge =>
+          'Chưa kết nối được Gemini. Vui lòng thử tra cứu lại sau.',
         'unavailable' => search.answerProvider == 'Gemini'
             ? 'Chưa kết nối được Gemini. Bạn có thể xem các đoạn liên quan bên dưới hoặc tra cứu lại.'
             : 'AI local chưa phản hồi. Bạn có thể xem các đoạn liên quan bên dưới hoặc tra cứu lại.',
+        _ when search.generalKnowledge =>
+          'Chưa có câu trả lời phù hợp. Hãy hỏi về dinh dưỡng hoặc ăn uống.',
         _ =>
           'Chưa tìm được đoạn tài liệu trả lời trực tiếp câu hỏi này. Hãy thử nêu chủ đề cụ thể hơn.',
       };

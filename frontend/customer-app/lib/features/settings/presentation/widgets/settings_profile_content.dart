@@ -15,7 +15,7 @@ class SettingsProfileContent extends StatelessWidget {
       required this.onEditProfile});
   final UserProfile profile;
   final int bookingCount;
-  final double totalSpent;
+  final int totalSpent;
   final VoidCallback onEditProfile;
 
   @override

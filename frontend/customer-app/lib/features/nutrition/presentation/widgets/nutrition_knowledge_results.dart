@@ -12,12 +12,16 @@ class NutritionKnowledgeResults extends StatelessWidget {
   Widget build(BuildContext context) {
     final presentation = NutritionKnowledgePresentation(search);
     final hasAnswer = presentation.hasAnswer;
-    final sources = hasAnswer ? search.answerSources : search.results;
+    final sources = search.generalKnowledge
+        ? search.references
+        : hasAnswer
+            ? search.answerSources
+            : search.results;
     final theme = Theme.of(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (search.localDemo) ...[
+      if (search.localDemo || search.generalKnowledge) ...[
         Text(
-            search.isAiSuggestion
+            search.isAiSuggestion || search.generalKnowledge
                 ? 'AI đề xuất · Gemini'
                 : 'Câu trả lời từ tài liệu${search.answerProvider == 'Gemini' ? ' · Gemini' : ' · Demo local'}',
             style: theme.textTheme.titleMedium),
@@ -34,24 +38,34 @@ class NutritionKnowledgeResults extends StatelessWidget {
           ),
         const SizedBox(height: AppSpacing.md),
       ],
-      if (sources.isNotEmpty) ...[
-        Text(
-            hasAnswer
-                ? 'Nguồn đã dùng'
-                : search.localDemo
-                    ? 'Đoạn liên quan để đối chiếu'
-                    : 'Kết quả cho “${search.query}”',
-            style: theme.textTheme.titleMedium),
+      if (search.generalKnowledge || sources.isNotEmpty) ...[
+        Semantics(
+          header: true,
+          child: Text(
+              search.generalKnowledge
+                  ? 'Tài liệu tham khảo'
+                  : hasAnswer
+                      ? 'Nguồn đã dùng'
+                      : search.localDemo
+                          ? 'Đoạn liên quan để đối chiếu'
+                          : 'Kết quả cho “${search.query}”',
+              style: theme.textTheme.titleMedium),
+        ),
         const SizedBox(height: AppSpacing.sm),
+        if (sources.isEmpty)
+          Text('Chưa tìm thấy tài liệu phù hợp với câu hỏi này.',
+              style: theme.textTheme.bodyMedium
+                  ?.copyWith(color: AppColors.textSecondary)),
         for (final (index, hit) in sources.indexed) ...[
           NutritionKnowledgeSourceCard(
             key: ValueKey('${search.query}:${hit.chunkId}'),
             hit: hit,
-            citation: hasAnswer &&
+            citation: !search.generalKnowledge &&
+                    hasAnswer &&
                     (search.answerProvider == 'Gemini' || sources.length > 1)
                 ? index + 1
                 : null,
-            showExcerpt: search.localDemo,
+            showExcerpt: search.localDemo && !search.generalKnowledge,
           ),
           const SizedBox(height: AppSpacing.sm),
         ],
