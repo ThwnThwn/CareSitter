@@ -35,9 +35,9 @@ class NutritionEntryBody extends StatelessWidget {
       top: false,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(
+          AppSpacing.section,
           AppSpacing.md,
-          AppSpacing.lg,
-          AppSpacing.md,
+          AppSpacing.section,
           AppSpacing.xl,
         ),
         children: [
