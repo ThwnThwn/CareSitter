@@ -89,4 +89,22 @@ void main() {
     expect(container.read(provider).hasCode, isFalse);
     expect(container.read(provider).quote, isNull);
   });
+
+  test('dismissed replacement cannot overwrite the already applied voucher',
+      () async {
+    final controller = container.read(provider.notifier);
+    final first = controller.apply(slot, candidateCode: 'care20');
+    repository.requests.single.response.complete(care20Quote);
+    expect(await first, isNull);
+
+    final replacement = controller.apply(slot, candidateCode: 'other');
+    final request = repository.requests.last;
+    expect(container.read(provider).canSubmitFor(slot), isFalse);
+    controller.cancelPreview();
+    expect(request.cancellation.isCancelled, isTrue);
+    request.response.complete(care20Quote);
+    await replacement;
+    expect(container.read(provider).quoteFor(slot), care20Quote);
+    expect(container.read(provider).canSubmitFor(slot), isTrue);
+  });
 }

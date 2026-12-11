@@ -162,9 +162,7 @@ input[type="checkbox"] { width: 17px; height: 17px; padding: 0; accent-color: va
 .skeleton-row { min-height: 47px; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; align-items: center; gap: 22px; }
 .skeleton-row span { height: 10px; border-radius: 5px; background: #e6eeea; animation: pulse 1.2s ease-in-out infinite alternate; }
 @keyframes pulse { to { opacity: .42; } }
-.spin { animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.inline-loading { display: inline-flex; align-items: center; gap: 6px; }
 
 .pagination { min-height: 53px; padding: 9px 15px; border-top: 1px solid var(--line); color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 14px; font-size: 12px; }
 .pagination > div { display: flex; align-items: center; gap: 9px; }

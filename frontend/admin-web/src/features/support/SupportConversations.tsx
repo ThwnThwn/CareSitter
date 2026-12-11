@@ -1,9 +1,9 @@
 import { DataRow, DataTable } from '../../components/DataTable';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { HubConnectionBuilder } from '@microsoft/signalr';
 import { API_BASE, TOKEN_KEY } from '../../api';
 import { EmptyState, ErrorBanner, SectionTitle, StatusChip, formatDate, shortId } from '../../components/Common';
-import { ChatConversation, supportChatApi } from './supportChatApi';
+import { useSupportQueue } from './useSupportQueue';
 import { SupportConversationDetail } from './SupportConversationDetail';
 
 const queues = [
@@ -14,51 +14,26 @@ const queues = [
 ];
 
 export function SupportConversations() {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [queue, setQueue] = useState('new');
-  const [items, setItems] = useState<ChatConversation[]>([]);
-  const [pages, setPages] = useState(1);
-  const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => setRevision(value => value + 1), []);
+  const activeId = useRef<string | null>(null);
+  const [conversationRevision, setConversationRevision] = useState(0);
+  const { enabled, items, hasMore, error, loading, refresh: refreshQueue, loadMore } = useSupportQueue(queue);
+
+  const refreshConversation = useCallback(() => setConversationRevision(value => value + 1), []);
+  const refresh = useCallback(() => {
+    refreshQueue();
+    refreshConversation();
+  }, [refreshQueue, refreshConversation]);
+
+  function selectConversation(id: string | null) {
+    activeId.current = id;
+    setSelectedId(id);
+  }
 
   useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      setLoading(true);
-      try {
-        const config = await supportChatApi.config();
-        if (cancelled) return;
-        setEnabled(config.enabled);
-        const itemsById = new Map<string, ChatConversation>();
-        let cursor: { createdAt: string; id: string } | undefined;
-        if (config.enabled) {
-          for (let index = 0; index < pages; index++) {
-            const page = await supportChatApi.list(queue, cursor);
-            if (cancelled) return;
-            for (const item of page.items) itemsById.set(item.id, item);
-            cursor = page.hasMore && page.nextCreatedAt && page.nextId
-              ? { createdAt: page.nextCreatedAt, id: page.nextId } : undefined;
-            if (!cursor) break;
-          }
-        } else {
-          setSelectedId(null);
-        }
-        setItems([...itemsById.values()]);
-        setHasMore(!!cursor);
-        setError('');
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : 'Không tải được hàng đợi.');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    void load();
-    return () => { cancelled = true; };
-  }, [queue, pages, revision]);
+    if (enabled === false) selectConversation(null);
+  }, [enabled]);
 
   useEffect(() => {
     const timer = window.setInterval(refresh, 15_000);
@@ -68,34 +43,36 @@ export function SupportConversations() {
   useEffect(() => {
     if (!enabled || !sessionStorage.getItem(TOKEN_KEY)) return;
     let cancelled = false;
+    let queueTimer: number | undefined;
     const connection = new HubConnectionBuilder()
       .withUrl(`${API_BASE}/hubs/support-chat`, {
         accessTokenFactory: () => sessionStorage.getItem(TOKEN_KEY) ?? '',
       }).withAutomaticReconnect().build();
-    for (const event of ['AdminQueueChanged', 'ConversationChanged', 'MessageCreated']) {
-      connection.on(event, () => { if (!cancelled) void refresh(); });
-    }
-    connection.onreconnected(() => {
+
+    connection.on('AdminQueueChanged', (event: { conversationId: string }) => {
       if (cancelled) return;
-      if (selectedId) void connection.invoke('JoinConversation', selectedId).catch(() => {});
-      void refresh();
+      if (queueTimer === undefined) {
+        queueTimer = window.setTimeout(() => {
+          queueTimer = undefined;
+          refreshQueue();
+        }, 750);
+      }
+      if (event.conversationId === activeId.current) refreshConversation();
     });
-    void connection.start().then(async () => {
-      if (cancelled) return;
-      if (selectedId) await connection.invoke('JoinConversation', selectedId);
-      refresh();
-    }).catch(() => { /* Polling remains the recovery path. */ });
-    return () => { cancelled = true; void connection.stop(); };
-  }, [enabled, selectedId, refresh]);
+    connection.onreconnected(() => { if (!cancelled) refresh(); });
+    void connection.start()
+      .then(() => { if (!cancelled) refresh(); })
+      .catch(() => { /* Polling remains the recovery path. */ });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(queueTimer);
+      void connection.stop();
+    };
+  }, [enabled, refresh, refreshConversation, refreshQueue]);
 
   function changeQueue(value: string) {
-    setSelectedId(null);
+    selectConversation(null);
     setQueue(value);
-    setItems([]);
-    setPages(1);
-    setHasMore(false);
-    setLoading(true);
-    setError('');
   }
 
   return <>
@@ -111,12 +88,12 @@ export function SupportConversations() {
             <td><strong>{item.subject}</strong><small>{shortId(item.id)}</small></td>
             <td>{shortId(item.ownerUserId)}</td><td>{formatDate(item.createdAt)}</td>
             <td><StatusChip value={item.status} /></td><td>{item.unreadCount}</td>
-            <td><button className="row-action" onClick={() => setSelectedId(item.id)}>Mở chat</button></td>
+            <td><button className="row-action" onClick={() => selectConversation(item.id)}>Mở chat</button></td>
           </DataRow>)}</DataTable></div>}
-        {hasMore && <button className="secondary" disabled={loading} onClick={() => setPages(value => value + 1)}>Tải thêm</button>}
+        {hasMore && <button className="secondary" disabled={loading} onClick={loadMore}>Tải thêm</button>}
       </section>
-      {selectedId && <SupportConversationDetail key={selectedId} id={selectedId} revision={revision}
-        onClose={() => setSelectedId(null)} onRefresh={refresh} />}
+      {enabled && selectedId && <SupportConversationDetail key={selectedId} id={selectedId} revision={conversationRevision}
+        onClose={() => selectConversation(null)} onQueueRefresh={refreshQueue} />}
     </>}
   </>;
 }

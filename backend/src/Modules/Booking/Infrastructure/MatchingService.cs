@@ -64,8 +64,9 @@ internal sealed class MatchingService(
             return Array.Empty<MatchingCandidate>();
 
         var caregiverIds = profiles.Select(x => x.Id).ToArray();
+        // Use LINQ membership explicitly so newer SDKs cannot bind the EF query to a Span overload.
         var conflicts = await bookingDb.Bookings.AsNoTracking()
-            .Where(x => x.CaregiverId != null && caregiverIds.Contains(x.CaregiverId.Value)
+            .Where(x => x.CaregiverId != null && Enumerable.Contains(caregiverIds, x.CaregiverId.Value)
                 && x.Status != BookingStatus.Completed
                 && x.Status != BookingStatus.Cancelled
                 && x.Status != BookingStatus.Refunded
@@ -76,7 +77,7 @@ internal sealed class MatchingService(
                 x.CaregiverId!.Value, x.Id, x.ScheduledStart, x.ScheduledEnd))
             .ToListAsync(ct);
         var held = await bookingDb.CaregiverSlotHolds.AsNoTracking()
-            .Where(x => x.BookingId != bookingId && caregiverIds.Contains(x.CaregiverId)
+            .Where(x => x.BookingId != bookingId && Enumerable.Contains(caregiverIds, x.CaregiverId)
                 && (x.Status == "COMMITTED" || (x.Status == "HELD" && x.ExpiresAt > clock.UtcNow))
                 && x.ScheduledStart < booking.ScheduledEnd && x.ScheduledEnd > booking.ScheduledStart)
             .Select(x => x.CaregiverId).ToListAsync(ct);

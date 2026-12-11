@@ -1,4 +1,5 @@
 import 'package:caresitter_customer/core/theme/app_theme.dart';
+import 'package:caresitter_customer/core/utils/currency_formatter.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -7,9 +8,10 @@ import '../../../controllers/booking_wizard_controller.dart';
 import '../../../controllers/booking_wizard_state.dart';
 import '../../booking_price_breakdown.dart';
 import 'booking_total_card.dart';
+import 'booking_voucher_sheet.dart';
 import 'wizard_card.dart';
 
-class BookingPromotionField extends ConsumerStatefulWidget {
+class BookingPromotionField extends ConsumerWidget {
   const BookingPromotionField({
     super.key,
     required this.args,
@@ -20,120 +22,79 @@ class BookingPromotionField extends ConsumerStatefulWidget {
   final num? estimatedAmount;
 
   @override
-  ConsumerState<BookingPromotionField> createState() =>
-      _BookingPromotionFieldState();
-}
-
-class _BookingPromotionFieldState extends ConsumerState<BookingPromotionField> {
-  late final TextEditingController _input;
-
-  @override
-  void initState() {
-    super.initState();
-    _input = TextEditingController(
-      text: ref.read(bookingPromotionProvider(widget.args)).code,
-    );
-  }
-
-  @override
-  void dispose() {
-    _input.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final flow = ref.watch(bookingWizardProvider(widget.args));
-    final provider = bookingPromotionProvider(widget.args);
-    final state = ref.watch(provider);
-    ref.listen(provider.select((value) => value.code), (_, code) {
-      if (_input.text != code) _input.text = code;
-    });
-    final controller = ref.read(provider.notifier);
-    final locked = flow.submitting || flow.uncertain;
-    final slot = flow.promotionSlot;
-    final quote = state.quoteFor(slot);
-    final canApply =
-        !locked && !state.checking && state.hasCode && slot != null;
-    final VoidCallback? apply = canApply ? () => controller.apply(slot) : null;
-    final status =
-        state.error ?? (quote == null ? null : 'Đã áp dụng mã ${quote.code}.');
+  Widget build(BuildContext context, WidgetRef ref) {
+    final flow = ref.watch(bookingWizardProvider(args));
+    final promotion = ref.watch(bookingPromotionProvider(args));
+    final quote = promotion.quoteFor(flow.promotionSlot);
+    final canOpen = !flow.submitting &&
+        !flow.uncertain &&
+        !promotion.checking &&
+        flow.promotionSlot != null;
+    final status = quote != null
+        ? '${quote.code} · Giảm ${formatVnd(quote.discountAmount)}'
+        : promotion.hasCode
+            ? '${promotion.code} · Cần kiểm tra lại'
+            : 'Chọn hoặc nhập mã';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         WizardCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          onTap: canOpen
+              ? () => showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    useSafeArea: true,
+                    constraints: const BoxConstraints(
+                        maxWidth: AppLayout.authFormMaxWidth),
+                    builder: (_) => BookingVoucherSheet(args: args),
+                  )
+              : null,
+          child: Row(
             children: [
-              TextField(
-                controller: _input,
-                onChanged: controller.setCode,
-                enabled: !locked,
-                autocorrect: false,
-                textCapitalization: TextCapitalization.characters,
-                textInputAction: TextInputAction.done,
-                maxLength: BookingPromotionController.maxCodeLength,
-                onSubmitted: (_) => apply?.call(),
-                decoration: const InputDecoration(
-                  labelText: 'Mã ưu đãi',
-                  counterText: '',
-                ),
-              ),
-              if (status != null)
-                _PromotionFeedback(
-                    message: status, hasError: state.error != null),
-              Wrap(
-                alignment: WrapAlignment.end,
-                spacing: AppSpacing.sm,
-                children: [
-                  if (state.code.isNotEmpty)
-                    TextButton(
-                      onPressed: locked ? null : () => controller.setCode(''),
-                      child: const Text('Bỏ mã'),
-                    ),
-                  if (quote == null)
-                    OutlinedButton(
-                      onPressed: apply,
-                      child: Text(
-                        state.checking ? 'Đang kiểm tra…' : 'Áp dụng',
+              const Icon(Icons.confirmation_number_outlined,
+                  color: AppColors.primary),
+              const SizedBox(width: AppSpacing.compact),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Mã ưu đãi',
+                        style: Theme.of(context).textTheme.titleSmall),
+                    const SizedBox(height: AppSpacing.xs),
+                    Text(status,
+                        style: TextStyle(
+                            color: quote != null
+                                ? AppColors.primaryDark
+                                : AppColors.textSecondary)),
+                    if (promotion.error case final message?)
+                      Padding(
+                        padding: const EdgeInsets.only(top: AppSpacing.xs),
+                        child: Text(message,
+                            style: const TextStyle(color: AppColors.error)),
                       ),
-                    ),
-                ],
-              ),
-              if (quote != null)
-                BookingPriceBreakdown(
-                  grossAmount: quote.grossAmount,
-                  discountAmount: quote.discountAmount,
+                  ],
                 ),
+              ),
+              if (canOpen)
+                const Icon(Icons.chevron_right, color: AppColors.textSecondary),
             ],
           ),
         ),
+        if (quote != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                AppSpacing.inset, 0, AppSpacing.inset, AppSpacing.compact),
+            child: BookingPriceBreakdown(
+              grossAmount: quote.grossAmount,
+              discountAmount: quote.discountAmount,
+            ),
+          ),
         BookingTotalCard(
           label: quote == null ? 'Tạm tính' : 'Cần thanh toán',
-          amount: quote?.customerPayableAmount ?? widget.estimatedAmount,
+          amount: quote?.customerPayableAmount ?? estimatedAmount,
         ),
       ],
     );
   }
-}
-
-class _PromotionFeedback extends StatelessWidget {
-  const _PromotionFeedback({required this.message, required this.hasError});
-
-  final String message;
-  final bool hasError;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.only(top: AppSpacing.sm),
-        child: Semantics(
-          liveRegion: true,
-          child: Text(
-            message,
-            style: TextStyle(
-                color: hasError ? AppColors.error : AppColors.primaryDark),
-          ),
-        ),
-      );
 }

@@ -2,15 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAdminMetadata } from '../../adminMetadata';
 import { ErrorBanner, formatDate, shortId } from '../../components/Common';
 import { ChatConversation, ChatMessage, supportChatApi } from './supportChatApi';
+import { useSupportRefresh } from './useSupportRefresh';
 
 type Props = {
   id: string;
   revision: number;
   onClose: () => void;
-  onRefresh: () => void;
+  onQueueRefresh: () => void;
 };
 
-export function SupportConversationDetail({ id, revision, onClose, onRefresh }: Props) {
+export function SupportConversationDetail({ id, revision, onClose, onQueueRefresh }: Props) {
   const { currentUser } = useAdminMetadata();
   const [detail, setDetail] = useState<ChatConversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -22,36 +23,37 @@ export function SupportConversationDetail({ id, revision, onClose, onRefresh }: 
   const messageList = useRef<HTMLDivElement>(null);
   const lastReadRequested = useRef(0);
 
-  useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      try {
-        const conversation = await supportChatApi.get(id);
-        if (cancelled) return;
-        setDetail(conversation);
-        let after = lastSequence.current;
-        let watermark: number | undefined;
-        const incoming: ChatMessage[] = [];
-        for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
-          const page = await supportChatApi.messages(id, after, watermark);
-          if (cancelled) return;
-          incoming.push(...page.items);
-          after = page.nextAfterSequence ?? after;
-          watermark ??= page.highWatermarkSequence;
-          if (!page.hasMore) break;
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const conversation = await supportChatApi.get(id, signal);
+      if (signal.aborted) return;
+      setDetail(conversation);
+      let after = lastSequence.current;
+      let watermark: number | undefined;
+      for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
+        const page = await supportChatApi.messages(id, after, watermark, signal);
+        if (signal.aborted) return;
+        if (page.items.length) {
+          lastSequence.current = page.items[page.items.length - 1].sequence;
+          setMessages(previous => [...previous, ...page.items]);
         }
-        if (incoming.length) {
-          lastSequence.current = after;
-          setMessages(previous => [...previous, ...incoming]);
-        }
-        setError('');
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : 'Không tải được hội thoại.');
+        if (!page.hasMore || page.nextAfterSequence == null || page.nextAfterSequence <= after) break;
+        after = page.nextAfterSequence;
+        watermark ??= page.highWatermarkSequence;
       }
+      setError('');
+    } catch (cause) {
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : 'Không tải được hội thoại.');
     }
-    void load();
-    return () => { cancelled = true; };
-  }, [id, revision]);
+  }, [id]);
+
+  const refresh = useSupportRefresh(load);
+  const lastRevision = useRef(revision);
+  useEffect(() => {
+    if (lastRevision.current === revision) return;
+    lastRevision.current = revision;
+    refresh();
+  }, [refresh, revision]);
 
   const markVisibleRead = useCallback(() => {
     const element = messageList.current;
@@ -61,17 +63,22 @@ export function SupportConversationDetail({ id, revision, onClose, onRefresh }: 
     const sequence = messages[messages.length - 1].sequence;
     if (sequence <= Math.max(detail.ownLastReadSequence, lastReadRequested.current)) return;
     lastReadRequested.current = sequence;
-    void supportChatApi.read(detail.id, sequence).catch(() => {
-      lastReadRequested.current = 0;
+    void supportChatApi.read(detail.id, sequence).then(onQueueRefresh).catch(() => {
+      if (lastReadRequested.current === sequence) lastReadRequested.current = 0;
     });
-  }, [currentUser.id, detail, messages]);
+  }, [currentUser.id, detail, messages, onQueueRefresh]);
 
   useEffect(() => { markVisibleRead(); }, [markVisibleRead]);
 
   async function act(operation: () => Promise<unknown>) {
     if (busy) return;
     setBusy(true);
-    try { await operation(); setError(''); onRefresh(); }
+    try {
+      await operation();
+      setError('');
+      refresh();
+      onQueueRefresh();
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Thao tác thất bại.'); }
     finally { setBusy(false); }
   }
@@ -89,7 +96,7 @@ export function SupportConversationDetail({ id, revision, onClose, onRefresh }: 
 
   return <section className="data-panel" aria-label="Chi tiết hội thoại">
     <button className="secondary" onClick={onClose}>Đóng chi tiết</button>
-    {error && <ErrorBanner message={error} onRetry={onRefresh} />}
+    {error && <ErrorBanner message={error} onRetry={refresh} />}
     {!detail ? (!error && <p>Đang tải tin nhắn…</p>) : <>
       <h2>{detail.subject}</h2>
       <p>Trạng thái: {detail.status} · Phụ trách: {detail.assignedAdminId ? shortId(detail.assignedAdminId) : 'Chưa nhận'}</p>

@@ -37,7 +37,7 @@ internal sealed class CatalogLookupService(CatalogDbContext db) : ICatalogLookup
         CancellationToken ct = default)
     {
         var service = await db.ServiceTypes.AsNoTracking()
-            .Where(x => x.Id == serviceTypeId && x.IsActive)
+            .Where(x => x.Id == serviceTypeId)
             .Select(x => new { x.Id, x.Name, x.Description })
             .SingleOrDefaultAsync(ct);
         return service is null

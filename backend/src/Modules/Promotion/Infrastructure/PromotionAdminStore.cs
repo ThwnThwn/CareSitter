@@ -175,7 +175,7 @@ internal sealed class PromotionAdminStore(
     private async Task<Result> CheckServicesAsync(IEnumerable<Guid> ids, CancellationToken ct)
     {
         foreach (var id in ids)
-            if (await catalog.GetServiceDisplayAsync(id, ct) is null) return InvalidServices();
+            if (!await catalog.ServiceIsActiveAsync(id, ct)) return InvalidServices();
         return Result.Success();
     }
 

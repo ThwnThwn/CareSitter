@@ -13,10 +13,12 @@ using CareSitter.Modules.Booking.Application.Commands.StartBookingEnRoute;
 using CareSitter.Modules.Booking.Application.Sync;
 using CareSitter.Modules.Booking.Domain;
 using CareSitter.Modules.Booking.Infrastructure;
+using CareSitter.Modules.Catalog;
 using CareSitter.SharedKernel.Results;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -35,6 +37,39 @@ public sealed class MainBookingFlowTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         if (_database is not null) await _database.DisposeAsync();
+    }
+
+    [PostgresFact]
+    public async Task BookingHistory_KeepsArchivedServiceAndPerBookingNoteInListAndDetail()
+    {
+        await using var db = CreateDb();
+        var booking = await SeedBookingAsync(db, "COMPLETED");
+        const string serviceName = "Dịch vụ đã ngừng";
+        const string note = "Gọi người nhà khi tới nơi";
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE catalog.service_types SET is_active = false, name = {serviceName} WHERE id = {booking.ServiceTypeId}");
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE booking.bookings SET care_notes = {note} WHERE id = {booking.Id}");
+
+        var services = new ServiceCollection();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:CareSitter"] = _database.ConnectionString }).Build();
+        new CatalogModule().RegisterServices(services, config);
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var catalog = scope.ServiceProvider.GetRequiredService<ICatalogLookupService>();
+        Assert.False(await catalog.ServiceIsActiveAsync(booking.ServiceTypeId));
+        var mapper = new BookingResponseMapper(db, new People(booking.CaregiverId!.Value, Guid.NewGuid(), true),
+            catalog, new SystemClock());
+        var stored = await db.Bookings.AsNoTracking().SingleAsync(b => b.Id == booking.Id);
+        var listRow = Assert.Single(await mapper.ToResponsesAsync([stored], default));
+        var detail = await mapper.ToResponseAsync(stored, default);
+        foreach (var response in new[] { listRow, detail })
+        {
+            Assert.Equal(serviceName, response.ServiceName);
+            Assert.Equal(note, response.Note);
+            Assert.Null(response.BeneficiaryNotes);
+        }
     }
 
     [PostgresFact]
@@ -464,11 +499,16 @@ public sealed class MainBookingFlowTests : IAsyncLifetime
         foreach (var task in await db.CareTasks.Where(x => x.BookingId == booking.Id).ToListAsync())
             task.MarkCompleted(caregiverUserId);
         await db.SaveChangesAsync();
-        var requested = await new RequestBookingCheckoutCommandHandler(
-            repository, actor, people, sync, chat, mapper)
-            .Handle(new(booking.Id), default);
+        var checkout = new RequestBookingCheckoutCommandHandler(
+            repository, actor, people, sync, chat, mapper);
+        var requested = await checkout.Handle(new(booking.Id, "  Đã hỗ trợ ăn tối.  "), default);
         Assert.True(requested.IsSuccess, requested.Error.Message);
         Assert.Equal(BookingStatus.CheckoutPendingReview, booking.Status);
+        var repeated = await checkout.Handle(new(booking.Id, "Ghi chú lần thử lại"), default);
+        Assert.Equal("booking.transition", repeated.Error.Code);
+        var checkoutEvent = await db.TimelineEvents.SingleAsync(x =>
+            x.BookingId == booking.Id && x.EventType == "CHECKOUT_MANUAL_REQUESTED");
+        Assert.Equal("Đã hỗ trợ ăn tối.", checkoutEvent.Note);
         var completed = await new CompleteBookingCommandHandler(repository,
             new Actor(booking.CustomerId, "CUSTOMER"), new Disputes(), sync,
             chat, new Audit(), mapper)

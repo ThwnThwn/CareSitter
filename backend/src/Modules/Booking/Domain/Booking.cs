@@ -57,6 +57,7 @@ public sealed class Booking : AggregateRoot
     /// <summary>Snapshot quyền thêm công việc phát sinh của gói tại thời điểm thanh toán.</summary>
     public bool AllowAdHocTasks { get; private set; }
     public string? RequiredSkills { get; private set; }
+    public string? CareNotes { get; private set; }
 
     public BookingStatus? StatusBeforeDispute { get; private set; }
     public BookingStatus Status { get; private set; }

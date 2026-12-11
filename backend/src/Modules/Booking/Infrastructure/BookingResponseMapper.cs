@@ -109,7 +109,7 @@ public sealed class BookingResponseMapper(
             x.SyncVersion,
             beneficiary?.DisplayName, caregiver?.DisplayName, address?.FullAddress, service?.Name,
             service?.Description,
-            beneficiary?.Notes,
+            string.IsNullOrWhiteSpace(x.CareNotes) ? beneficiary?.Notes : x.CareNotes,
             beneficiary?.Age,
             beneficiary?.Relationship,
             beneficiary?.Condition,

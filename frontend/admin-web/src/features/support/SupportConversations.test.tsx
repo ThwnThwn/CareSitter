@@ -1,8 +1,28 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { TOKEN_KEY } from '../../api';
 import { SupportConversations } from './SupportConversations';
 import { supportChatApi, type ChatConversation } from './supportChatApi';
+
+const hub = vi.hoisted(() => {
+  const handlers = new Map<string, (event: { conversationId: string }) => void>();
+  return {
+    handlers,
+    start: vi.fn(async () => undefined),
+    stop: vi.fn(async () => undefined),
+    invoke: vi.fn(async () => undefined),
+    onreconnected: vi.fn(),
+    on: (name: string, handler: (event: { conversationId: string }) => void) => handlers.set(name, handler),
+  };
+});
+vi.mock('@microsoft/signalr', () => ({
+  HubConnectionBuilder: class {
+    withUrl() { return this; }
+    withAutomaticReconnect() { return this; }
+    build() { return hub; }
+  },
+}));
 
 vi.mock('../../adminMetadata', () => ({
   useAdminMetadata: () => ({ currentUser: { id: 'admin-1' }, statusDefinitions: {} }),
@@ -22,6 +42,8 @@ const conversation: ChatConversation = {
 };
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  hub.handlers.clear();
   vi.mocked(supportChatApi.config).mockResolvedValue({ enabled: true });
   vi.mocked(supportChatApi.list).mockResolvedValue({ items: [conversation],
     hasMore: false, nextCreatedAt: null, nextId: null });
@@ -77,6 +99,43 @@ it('loads the selected conversation while a previous request is still pending', 
   await screen.findByRole('heading', { name: second.subject });
   await act(async () => finishFirst(assigned));
   expect(screen.queryByRole('heading', { name: assigned.subject })).toBeNull();
+});
+
+it('keeps an active message read running and coalesces events for the open conversation', async () => {
+  sessionStorage.setItem(TOKEN_KEY, 'test');
+  const initial = vi.mocked(supportChatApi.messages).getMockImplementation()!;
+  let finishRead!: () => void;
+  vi.mocked(supportChatApi.messages).mockImplementationOnce((id, after, watermark, signal) =>
+    new Promise(resolve => { finishRead = () => { void initial(id, after, watermark, signal).then(resolve); }; }));
+  render(<SupportConversations />);
+  await userEvent.click(await screen.findByRole('button', { name: 'Mở chat' }));
+  await waitFor(() => expect(finishRead).toBeDefined());
+  const emit = hub.handlers.get('AdminQueueChanged')!;
+  await act(async () => emit({ conversationId: 'unrelated' }));
+  expect(supportChatApi.messages).toHaveBeenCalledTimes(1);
+
+  await act(async () => emit({ conversationId: conversation.id }));
+  await act(async () => emit({ conversationId: conversation.id }));
+  expect(supportChatApi.messages).toHaveBeenCalledTimes(1);
+
+  await act(async () => finishRead());
+  expect(await screen.findByText(/Tin 125/)).toBeTruthy();
+  await waitFor(() => expect(supportChatApi.messages).toHaveBeenCalledTimes(3));
+  expect(hub.start).toHaveBeenCalledTimes(1);
+});
+
+it('loads only the next page when expanding the queue', async () => {
+  vi.mocked(supportChatApi.list)
+    .mockResolvedValueOnce({ items: [conversation], hasMore: true,
+      nextCreatedAt: conversation.createdAt, nextId: conversation.id })
+    .mockResolvedValueOnce({ items: [second], hasMore: false, nextCreatedAt: null, nextId: null });
+  render(<SupportConversations />);
+  await userEvent.click(await screen.findByRole('button', { name: 'Tải thêm' }));
+  expect(await screen.findByText(second.subject)).toBeTruthy();
+  expect(screen.getByText(conversation.subject)).toBeTruthy();
+  expect(supportChatApi.list).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(supportChatApi.list).mock.calls[1][1])
+    .toEqual({ createdAt: conversation.createdAt, id: conversation.id });
 });
 
 it('recovers more than 100 messages and claims with the displayed version', async () => {

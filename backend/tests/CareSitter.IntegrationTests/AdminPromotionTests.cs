@@ -26,6 +26,7 @@ public sealed class AdminPromotionTests : IAsyncLifetime
 {
     private static readonly Guid CustomerId = Guid.Parse("a0000000-0000-0000-0000-0000000000c1");
     private static readonly Guid ServiceId = Guid.Parse("a0000000-0000-0000-0000-0000000000f1");
+    private static readonly Guid ArchivedServiceId = Guid.Parse("a0000000-0000-0000-0000-0000000000f2");
     private PostgresRaceTestDatabase _database = null!;
     private readonly Clock _clock = new(DateTimeOffset.UtcNow);
     public async Task InitializeAsync() => _database = await PostgresRaceTestDatabase.CreateAsync();
@@ -173,6 +174,8 @@ public sealed class AdminPromotionTests : IAsyncLifetime
         {
             var invalid = await Store(db).CreateAsync(Configuration() with { EligibleServiceIds = [Guid.NewGuid()] }, default);
             Assert.Equal("promotion.invalid_services", invalid.Error.Code);
+            var archived = await Store(db).CreateAsync(Configuration() with { EligibleServiceIds = [ArchivedServiceId] }, default);
+            Assert.Equal("promotion.invalid_services", archived.Error.Code);
         }
         var state = await CreateAsync(Configuration());
         await using (var db = Context())
@@ -321,7 +324,7 @@ public sealed class AdminPromotionTests : IAsyncLifetime
     private sealed class CatalogStub : ICatalogLookupService
     {
         public Task<ServiceDisplaySummary?> GetServiceDisplayAsync(Guid id, CancellationToken ct = default) =>
-            Task.FromResult(id == ServiceId ? new ServiceDisplaySummary(id, "Service") : null);
+            Task.FromResult(id == ServiceId || id == ArchivedServiceId ? new ServiceDisplaySummary(id, "Service") : null);
         public Task<bool> AddressBelongsToAsync(Guid id, Guid customer, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> AddressIsVerifiedForBookingAsync(Guid id, Guid customer, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<bool> ServiceIsActiveAsync(Guid id, CancellationToken ct = default) => Task.FromResult(id == ServiceId);

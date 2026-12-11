@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useId, useRef } from 'react';
-import { AlertCircle, Inbox, LoaderCircle, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, Inbox, RefreshCw, X } from 'lucide-react';
 import { useAdminMetadata } from '../adminMetadata';
 // Utility functions sống trong utils/format.ts — re-export ở đây để backward-compatible
 export { formatMoney, formatDate, shortId } from '../utils/format';
@@ -43,10 +43,6 @@ export function LoadingTable({ rows = 6, columns = 5 }: { rows?: number; columns
       {Array.from({ length: columns }).map((__, column) => <span key={column} />)}
     </div>)}
   </div>;
-}
-
-export function InlineLoading({ label = 'Đang xử lý…' }: { label?: string }) {
-  return <span className="inline-loading"><LoaderCircle size={16} className="spin" />{label}</span>;
 }
 
 export function Pagination({ page, pageSize, total, onChange, showSinglePage = false, summary }: {

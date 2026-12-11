@@ -13,6 +13,8 @@ final bookingPromotionProvider = AutoDisposeNotifierProvider.family<
     BookingPromotionState,
     BookingWizardArgs>(BookingPromotionController.new);
 
+const _previewUnavailable = 'Chưa kiểm tra được mã ưu đãi. Vui lòng thử lại.';
+
 class BookingPromotionController extends AutoDisposeFamilyNotifier<
     BookingPromotionState, BookingWizardArgs> {
   late AuthSessionScope _session;
@@ -33,47 +35,59 @@ class BookingPromotionController extends AutoDisposeFamilyNotifier<
   }
 
   void requireReapply(String message) {
-    if (!state.hasCode) return;
+    if (!state.hasCode && !state.checking) return;
     _cancelRequest();
-    state = BookingPromotionState(code: state.code, error: message);
+    state = BookingPromotionState(
+        code: state.code, error: state.hasCode ? message : null);
   }
 
-  Future<void> apply(PromotionBookingSlot slot) async {
+  Future<String?> apply(PromotionBookingSlot slot,
+      {String? candidateCode}) async {
     final session = _session;
-    if (!session.isCurrent || state.checking || !state.hasCode) return;
-    final input = state.code;
+    if (!session.isCurrent || state.checking) return _previewUnavailable;
+    final previous = state;
+    final input = candidateCode ?? previous.code;
     final code = input.trim().toUpperCase();
+    if (code.isEmpty) return 'Vui lòng nhập mã ưu đãi.';
     if (code.length > maxCodeLength) {
-      requireReapply('Mã ưu đãi chỉ được tối đa $maxCodeLength ký tự.');
-      return;
+      const message = 'Mã ưu đãi chỉ được tối đa $maxCodeLength ký tự.';
+      if (candidateCode == null) requireReapply(message);
+      return message;
     }
 
     final request = ApiCancellation();
     _request = request;
     bool current() => identical(_request, request) && session.isCurrent;
-    state = BookingPromotionState(code: input, checking: true);
+    state = previous.withChecking(true);
+    String fail(String message) {
+      if (current()) {
+        state = candidateCode == null
+            ? BookingPromotionState(code: input, error: message)
+            : previous;
+      }
+      return message;
+    }
+
     try {
       final quote = await ref
           .read(promotionRepositoryProvider)
           .preview(code, slot, request);
-      if (current()) {
-        state =
-            BookingPromotionState(code: quote.code, quote: quote, slot: slot);
-      }
+      if (!current()) return _previewUnavailable;
+      state = BookingPromotionState(code: quote.code, quote: quote, slot: slot);
+      return null;
     } on AppApiException catch (error) {
-      if (current()) {
-        state = BookingPromotionState(
-            code: input, error: error.isCancelled ? null : error.message);
-      }
+      return fail(error.isCancelled ? _previewUnavailable : error.message);
     } on FormatException {
-      if (current()) {
-        state = BookingPromotionState(
-            code: input,
-            error: 'Chưa kiểm tra được mã ưu đãi. Vui lòng thử lại.');
-      }
+      return fail(_previewUnavailable);
     } finally {
       if (identical(_request, request)) _request = null;
     }
+  }
+
+  void cancelPreview() {
+    if (!state.checking) return;
+    _cancelRequest();
+    state = state.withChecking(false);
   }
 
   void _cancelRequest() {

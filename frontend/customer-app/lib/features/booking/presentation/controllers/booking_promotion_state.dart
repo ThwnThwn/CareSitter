@@ -22,4 +22,7 @@ class BookingPromotionState {
 
   bool canSubmitFor(PromotionBookingSlot? bookingSlot) =>
       !checking && (!hasCode || quoteFor(bookingSlot) != null);
+
+  BookingPromotionState withChecking(bool value) => BookingPromotionState(
+      code: code, quote: quote, slot: slot, checking: value, error: error);
 }
